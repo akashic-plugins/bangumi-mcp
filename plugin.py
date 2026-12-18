@@ -21,6 +21,7 @@ from .bangumi._host_contract import (
     INSTALLED_ASSETS,
     TIMERS,
     TOOLS,
+    WATCH_EVENTS,
     BoundTool,
     CallSource,
     PluginContext,
@@ -28,6 +29,7 @@ from .bangumi._host_contract import (
 )
 from .bangumi.runtime import BangumiRuntime, build_runtime
 from .bangumi.settings import parse_settings
+from .bangumi.settings_form import register_configuration
 from .bangumi.tools import ToolCatalog, ToolEntry
 
 api_version = 3
@@ -37,14 +39,17 @@ desc = "查询 Bangumi 收藏与观看进度；写入需逐字确认"
 
 inject = (TOOLS, INSTALLED_ASSETS, CREDENTIALS, TIMERS)
 
-# 宿主的 `main.py setup` 不再执行插件 configure.py；配置入口改为插件自有命令。
+# 在没有设置界面或需要配置放送提醒时提供独立命令。
 entrypoints = {"bangumi-configure": "configure.main"}
 
 
 async def apply(ctx: PluginContext) -> None:
     """解析固定配置，注册 Skill 资产、工具目录与放送刷新循环。"""
 
-    settings = parse_settings(ctx.config)
+    settings = parse_settings(ctx.config) if ctx.config else None
+    await register_configuration(ctx)
+    if settings is None:
+        return
     runtime = build_runtime(
         settings=settings,
         data_dir=Path(ctx.data_root),
@@ -52,6 +57,7 @@ async def apply(ctx: PluginContext) -> None:
         timers=ctx.require(TIMERS),
         ctx=ctx,
     )
+    await ctx.effect(lambda: runtime.aclose, label="bangumi-runtime")
     await ctx.require(INSTALLED_ASSETS).register(ctx, "skills", "skills")
     await _register_tool_catalog(ctx, runtime.catalog())
     await _register_refresh_lifecycle(ctx, runtime)
@@ -62,11 +68,13 @@ async def _register_alert_bridge(
     ctx: PluginContext,
     runtime: BangumiRuntime,
 ) -> None:
-    """eventmail 可用时登记告警桥；缺失时只保留本地抓取与手动工具。
+    """优先交给值班，兼容旧版告警邮箱。两者均缺席时保留本地查询。"""
 
-    与刷新循环不同，这里不按 ``anime_push.enabled`` 提前返回：已有 pending
-    事件仍应能被投递，桥本身不产生外部工作。
-    """
+    await ctx.inject(
+        (WATCH_EVENTS,),
+        runtime.deploy_watch_bridge,
+        name="bangumi-watch-bridge",
+    )
 
     async def apply_alert_bridge(child: PluginContext) -> None:
         _ = await runtime.deploy_alert_bridge(child)

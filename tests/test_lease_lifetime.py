@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -249,3 +250,95 @@ def test_enter_lease_keeps_the_context_manager_alive(
             await lease.aclose()
 
     assert asyncio.run(exercise()) == "secret-token"
+
+
+def test_lease_expiring_during_work_does_not_replay_operation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bangumi.client import BangumiApiError
+
+    runtime, credentials = _runtime_with_background_lease(tmp_path, monkeypatch)
+    lease = _new_lease(credentials)
+    runtime._background_lease = lease
+    calls = 0
+
+    def write_once() -> None:
+        nonlocal calls
+        calls += 1
+        lease.closed = True
+        raise BangumiApiError("远端结果未知", network_error="connection")
+
+    with pytest.raises(BangumiApiError):
+        asyncio.run(runtime._run_in_lease(write_once))
+    assert calls == 1
+    assert not credentials.opened
+
+
+def test_cancelling_work_drains_thread_before_releasing_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bangumi.transport import cancellation
+
+    runtime, credentials = _runtime_with_background_lease(tmp_path, monkeypatch)
+    lease_states = []
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        draining = asyncio.Event()
+        release = threading.Event()
+
+        def work() -> None:
+            stop = cancellation.get()
+            loop.call_soon_threadsafe(started.set)
+            assert stop is not None and stop.wait(2)
+            loop.call_soon_threadsafe(draining.set)
+            assert release.wait(2)
+            lease_states.append(credentials.leases[0].closed)
+
+        task = asyncio.create_task(runtime._run_in_lease(work))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        await asyncio.wait_for(draining.wait(), timeout=2)
+        try:
+            task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not task.done()
+            assert not credentials.leases[0].closed
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(exercise())
+    assert lease_states == [False]
+    assert credentials.leases[0].closed
+
+
+def test_background_step_recovers_expired_lease_without_a_tool_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bangumi.anime_updates import CATALOG_INTERVAL_SECONDS
+    from bangumi.client import BangumiClient
+
+    runtime, credentials = _runtime_with_background_lease(tmp_path, monkeypatch)
+    stale = _new_lease(credentials)
+    stale.closed = True
+    runtime._background_lease = stale
+    calls = []
+
+    def read(self, method, path, **kwargs):
+        calls.append(path)
+        assert self._token_provider()
+        if path == "/v0/me":
+            return {"username": "tester"}
+        return {"total": 0, "data": [], "limit": 50, "offset": 0}
+
+    monkeypatch.setattr(BangumiClient, "_request_json", read)
+    coordinator = runtime._coordinator()
+    coordinator._jitter = lambda seconds: seconds
+    assert asyncio.run(coordinator.run_step("catalog")) == CATALOG_INTERVAL_SECONDS
+    assert calls == ["/v0/me", "/v0/users/tester/collections"]
+    assert len(credentials.leases) == 1
+    assert credentials.leases[0].closed

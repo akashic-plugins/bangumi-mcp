@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from bangumi_test_plugin.bangumi.anilist import AniListNotFoundError
+from bangumi_test_plugin.bangumi.anilist import AniListApiError, AniListNotFoundError
 from bangumi_test_plugin.bangumi.anime_updates import (
     AnimeUpdateCoordinator,
     AnimeUpdateStateError,
@@ -279,6 +279,82 @@ def test_due_failure_retries_without_assuming_unwatched(tmp_path: Path) -> None:
     assert row["next_retry_at"] == int(NOW.timestamp()) + 900
 
 
+@pytest.mark.parametrize(
+    ("status", "network_error", "retry_after", "expected_delay"),
+    [
+        (None, "timeout", None, 900),
+        (401, None, None, 86_400),
+        (403, None, None, 86_400),
+        (429, None, 80, 80),
+        (429, None, 0, 1),
+        (429, None, float("nan"), 900),
+        (429, None, 86_401, 900),
+        (502, None, None, 900),
+        (503, None, 30, 30),
+        (503, None, 0, 1),
+        (503, None, -5, 900),
+        (504, None, None, 900),
+    ],
+)
+def test_due_outage_stops_batch_and_backs_off_from_failure_time(
+    tmp_path: Path,
+    status: int | None,
+    network_error: str | None,
+    retry_after: float | None,
+    expected_delay: int,
+) -> None:
+    store = store_at(tmp_path)
+    seed_schedule(store, episode_id=1007)
+    seed_schedule(store, episode_id=1008)
+    now = NOW
+
+    class Unavailable(FakeBangumi):
+        def get_episode_collection(self, episode_id: int) -> dict[str, Any]:
+            nonlocal now
+            self.episode_collection_calls.append(episode_id)
+            now += timedelta(seconds=12)
+            raise BangumiApiError(
+                "unavailable", status_code=status, network_error=network_error,
+                retry_after_seconds=retry_after,
+            )
+
+    bangumi = Unavailable()
+    updates = AnimeUpdateCoordinator(
+        store, bangumi, FakeAniList(), AnimePushSettings(enabled=True),
+        clock=lambda: now, jitter=lambda seconds: seconds,
+    )
+    delay = asyncio.run(updates.run_step("due"))
+
+    assert delay == expected_delay
+    assert bangumi.episode_collection_calls == [1007]
+    assert store.fetch_pending(0, 50) == []
+    assert store.poll_failure_count("due") == 1
+    assert store.poll_next_run_at("due") == int(now.timestamp()) + expected_delay
+    row = database_row(store, "SELECT * FROM schedules WHERE episode_id=1007")
+    assert row["state"] == "scheduled"
+    assert row["last_error"] == (network_error or f"http_{status}")
+    assert row["next_retry_at"] == store.poll_next_run_at("due")
+    assert database_row(
+        store, "SELECT failure_count FROM schedules WHERE episode_id=1008",
+    )["failure_count"] == 0
+
+
+def test_due_bad_item_does_not_block_other_episodes(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    seed_schedule(store, episode_id=1007)
+    seed_schedule(store, episode_id=1008)
+
+    class BadEpisode(FakeBangumi):
+        def get_episode_collection(self, episode_id: int) -> dict[str, Any]:
+            if episode_id == 1007:
+                return {}
+            return super().get_episode_collection(episode_id)
+
+    coordinator(store, BadEpisode()).evaluate_due()
+
+    assert [item["event_id"] for item in store.fetch_pending(0, 50)] == ["episode:1008"]
+
+
 def test_unchanged_schedule_refresh_preserves_due_retry_state(tmp_path: Path) -> None:
     store = store_at(tmp_path)
     seed_schedule(store)
@@ -453,6 +529,56 @@ def test_automatic_mapping_requires_unique_strict_candidate(tmp_path: Path) -> N
     assert mapping["valid"] == 1
     assert mapping["method"] == "automatic"
     assert anilist.search_calls == ["Test Anime"]
+
+
+@pytest.mark.parametrize("network_error", ["connection", None])
+def test_catalog_isolates_bad_subject_but_stops_on_network_failure(
+    tmp_path: Path, network_error: str | None,
+) -> None:
+    store = store_at(tmp_path)
+    calls: list[int] = []
+
+    class BrokenFirstSubject(FakeBangumi):
+        def list_collections(self, username: str, **kwargs: Any) -> dict[str, Any]:
+            return {"total": 2, "data": [{"subject_id": 41}, {"subject_id": 42}]}
+
+        def get_subject(self, subject_id: int) -> dict[str, Any]:
+            calls.append(subject_id)
+            if subject_id == 41:
+                raise BangumiApiError("failed", network_error=network_error)
+            return super().get_subject(subject_id)
+
+    updates = coordinator(store, BrokenFirstSubject())
+    assert asyncio.run(updates.run_step("catalog")) == 900
+    assert calls == ([41] if network_error else [41, 42])
+    assert [s["subject_id"] for s in store.active_subjects()] == (
+        [] if network_error else [42]
+    )
+
+
+def test_schedule_outage_keeps_old_mapping_and_stops_before_second_subject(
+    tmp_path: Path,
+) -> None:
+    store = store_at(tmp_path)
+    seed_schedule(store)
+    store.upsert_catalog(
+        CatalogSubject(43, "测试", "Test", "2026-07-01", "TV", 8, "other"),
+        [], NOW,
+    )
+
+    class Unavailable(FakeAniList):
+        def get_anime(self, media_id: int) -> dict[str, Any]:
+            self.get_calls.append(media_id)
+            raise AniListApiError("failed", network_error="tls")
+
+    anilist = Unavailable()
+    config = AnimePushSettings(enabled=True, media_id_overrides={42: 154587, 43: 2})
+    updates = coordinator(store, FakeBangumi(), anilist=anilist, config=config)
+    previous = store.mapping_for(42)
+    assert asyncio.run(updates.run_step("schedule")) == 900
+    assert anilist.get_calls == [154587]
+    assert store.mapping_for(42) == previous
+    assert database_row(store, "SELECT error_code FROM poll_state")["error_code"] == "tls"
 
 
 def test_missing_explicit_override_invalidates_old_mapping(tmp_path: Path) -> None:

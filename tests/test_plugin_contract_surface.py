@@ -138,7 +138,8 @@ def test_plugin_declares_skills_and_tools() -> None:
     assert "runtime.catalog()" in source
     assert "parse_settings" in source
     assert (REPO / "skills/bangumi/SKILL.md").is_file()
-    assert (REPO / "requirements.txt").is_file()
+    assert (REPO / "requirements.inprocess.txt").is_file()
+    assert not (REPO / "requirements.txt").exists()
 
 
 def test_plugin_injects_required_service_keys() -> None:

@@ -1,39 +1,26 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-from typing import Any, Protocol
+from typing import Any
 from urllib.parse import quote
 
 import requests
 
 from .settings import BangumiRuntimeConfig
+from .transport import (
+    ApiError,
+    HttpTransport,
+    SessionPool,
+    request,
+    retry_after_seconds,
+)
 
 API_BASE_URL = "https://api.bgm.tv"
-REQUEST_TIMEOUT = (3.05, 15.0)
+_NOT_COLLECTED = object()
 
 
-class BangumiApiError(RuntimeError):
-    def __init__(
-        self,
-        message: str,
-        *,
-        status_code: int | None = None,
-        retry_after_seconds: float | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.retry_after_seconds = retry_after_seconds
-
-
-class HttpTransport(Protocol):
-    def request(
-        self,
-        method: str,
-        url: str,
-        **kwargs: Any,
-    ) -> requests.Response: ...
+class BangumiApiError(ApiError):
+    pass
 
 
 class BangumiClient:
@@ -45,7 +32,7 @@ class BangumiClient:
     ) -> None:
         self._token_provider = config.token_provider
         self._user_agent = config.user_agent
-        self._session: HttpTransport = session or requests
+        self._session = session if session is not None else SessionPool()
 
     def get_me(self) -> dict[str, Any]:
         return self._object(self._request_json("GET", "/v0/me"), "当前用户")
@@ -67,7 +54,7 @@ class BangumiClient:
             f"/v0/users/{encoded_username}/collections/{subject_id}",
             allow_not_found=True,
         )
-        if payload is None:
+        if payload is _NOT_COLLECTED:
             return None
         return self._object(payload, "收藏")
 
@@ -277,37 +264,32 @@ class BangumiClient:
         token = self._token_provider()
         if not isinstance(token, str) or not token:
             raise BangumiApiError("缺少 Bangumi Access Token")
-        try:
-            response = self._session.request(
-                method,
-                f"{API_BASE_URL}{path}",
-                headers={
-                    "Accept": "application/json",
-                    "Authorization": f"Bearer {token}",
-                    "User-Agent": self._user_agent,
-                },
-                params=dict(params) if params is not None else None,
-                json=dict(json_body) if json_body is not None else None,
-                timeout=REQUEST_TIMEOUT,
-            )
-        except requests.Timeout:
-            raise BangumiApiError("Bangumi API 请求超时，远端结果未知") from None
-        except requests.ConnectionError:
-            raise BangumiApiError("无法连接 Bangumi API") from None
-        except requests.RequestException:
-            raise BangumiApiError("Bangumi API 请求失败") from None
-
+        response = request(
+            self._session,
+            BangumiApiError,
+            "Bangumi",
+            method,
+            f"{API_BASE_URL}{path}",
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": self._user_agent,
+            },
+            params=dict(params) if params is not None else None,
+            json=dict(json_body) if json_body is not None else None,
+            write=method != "GET",
+        )
         if allow_not_found and response.status_code == 404:
-            return None
+            return _NOT_COLLECTED
         if response.status_code not in expected_status:
             detail = self._error_detail(response, token)
             raise BangumiApiError(
                 f"Bangumi API 返回 HTTP {response.status_code}{detail}",
                 status_code=response.status_code,
-                retry_after_seconds=_retry_after_seconds(response),
+                retry_after_seconds=retry_after_seconds(response),
             )
         # 204 无 body；202 线上实测也是空 body（content-length: 0），不能走 JSON 解析。
-        if response.status_code == 204 or not response.content:
+        if method != "GET" and (response.status_code == 204 or not response.content):
             return None
         try:
             return response.json()
@@ -372,24 +354,3 @@ def _response_int(
     # 类型不符(TypeError)与越界(ValueError)都是响应不合约，统一转成 API 错误。
     except (TypeError, ValueError) as error:
         raise BangumiApiError(str(error)) from None
-
-
-def _retry_after_seconds(response: requests.Response) -> float | None:
-    headers = getattr(response, "headers", {})
-    value = headers.get("Retry-After") if isinstance(headers, Mapping) else None
-    if not isinstance(value, str) or not value.strip():
-        return None
-    clean = value.strip()
-    try:
-        seconds = float(clean)
-    except ValueError:
-        try:
-            retry_at = parsedate_to_datetime(clean)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=timezone.utc)
-        seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
-    if seconds < 0 or seconds > 86_400:
-        return None
-    return seconds

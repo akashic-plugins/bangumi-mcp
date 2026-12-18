@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -183,6 +183,20 @@ class _FakeContext:
     optional: list[tuple[tuple[object, ...], object, str]] = field(
         default_factory=list
     )
+
+    cleanups: dict[str, Any] = field(default_factory=dict)
+    spawned: list[asyncio.Task[None]] = field(default_factory=list)
+
+    async def spawn(
+        self, coroutine: Coroutine[Any, Any, None], *, name: str
+    ) -> asyncio.Task[None]:
+        task = asyncio.create_task(coroutine, name=name)
+        self.spawned.append(task)
+        return task
+
+    async def effect(self, setup: Callable[[], object], *, label: str) -> object:
+        self.cleanups[label] = setup()
+        return object()
 
     def require(self, key: object) -> object:
         try:

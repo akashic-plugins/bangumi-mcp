@@ -8,10 +8,11 @@ import random
 import sqlite3
 import threading
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from math import ceil
 from numbers import Real
 from pathlib import Path
 from time import monotonic
@@ -21,6 +22,7 @@ from zoneinfo import ZoneInfo
 from .anilist import AniListApiError, AniListNotFoundError
 from .client import BangumiApiError
 from .settings import AnimePushSettings
+from .transport import ApiError, run_sync_to_completion
 
 logger = logging.getLogger(__name__)
 SCHEMA_VERSION = "1"
@@ -517,6 +519,29 @@ class AnimeUpdateStore:
                 """,
                 (limit, offset),
             ).fetchall()
+        return self._decode_events(rows)
+
+    def fetch_recent_pending(self, now: datetime, limit: int) -> list[dict[str, object]]:
+        """只向值班补交仍在提醒窗口内的事件。历史记录继续保留给手动查询。"""
+
+        _bounded_int(limit, "limit", minimum=1, maximum=50)
+        epoch = int(_aware_utc(now).timestamp())
+        self.initialize()
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT event_id, payload_json FROM events JOIN schedules USING (episode_id)
+                WHERE events.state = 'pending' AND schedules.state = 'pending'
+                  AND notify_at BETWEEN ? AND ?
+                ORDER BY events.created_at, event_id
+                LIMIT ?
+                """,
+                (epoch - RECOVERY_WINDOW_SECONDS, epoch, limit),
+            ).fetchall()
+        return self._decode_events(rows)
+
+    @staticmethod
+    def _decode_events(rows: list[sqlite3.Row]) -> list[dict[str, object]]:
         result: list[dict[str, object]] = []
         for row in rows:
             try:
@@ -778,7 +803,9 @@ class AnimeUpdateCoordinator:
         *,
         clock: Callable[[], datetime] | None = None,
         jitter: Callable[[float], float] | None = None,
+        run_work: Callable[[Callable[[], None]], Awaitable[None]] = run_sync_to_completion,
     ) -> None:
+        self._run_work = run_work
         self.store = store
         self.bangumi = bangumi
         self.anilist = anilist
@@ -835,7 +862,7 @@ class AnimeUpdateCoordinator:
                     raise BangumiApiError("Bangumi 条目 ID 与请求不匹配")
                 self.store.upsert_catalog(subject, episodes, now)
             except Exception as error:
-                if _is_auth_or_rate_limit(error):
+                if _should_stop_batch(error):
                     raise
                 if first_failure is None:
                     first_failure = error
@@ -916,7 +943,7 @@ class AnimeUpdateCoordinator:
                     _error_code(error),
                 )
             except Exception as error:
-                if _is_auth_or_rate_limit(error):
+                if _should_stop_batch(error):
                     raise
                 if first_failure is None:
                     first_failure = error
@@ -967,8 +994,9 @@ class AnimeUpdateCoordinator:
                         schedule["mapping_fingerprint"]
                     ),
                 )
-            # 单条事件失败要记录并安排重试；漏捕一类异常会让整轮轮询中断。
-            except Exception as error:  # noqa: BLE001 - 逐条隔离并转入重试
+            except Exception as error:
+                # 请求可能耗时很久。退避从收到失败时开始，而非整批开始时。
+                failed_at = _aware_utc(self._clock())
                 delay = _retry_delay(
                     error,
                     int(schedule["failure_count"]),
@@ -976,14 +1004,17 @@ class AnimeUpdateCoordinator:
                 )
                 self.store.record_due_failure(
                     episode_id,
-                    next_retry_at=now_epoch + int(delay),
+                    next_retry_at=ceil(failed_at.timestamp() + delay),
                     error_code=_error_code(error),
-                    now=now,
+                    now=failed_at,
                     expected_notify_at=int(schedule["notify_at"]),
                     expected_mapping_fingerprint=str(
                         schedule["mapping_fingerprint"]
                     ),
                 )
+                if _should_stop_batch(error):
+                    # 保留单集失败记录，同时让整轮 poll 进入退避。
+                    raise
                 logger.warning(
                     "[anime_push.due] 单集复核失败 episode_id=%s error=%s",
                     episode_id,
@@ -1101,7 +1132,7 @@ class AnimeUpdateCoordinator:
         interval: int,
     ) -> float:
         try:
-            await _run_sync_to_completion(method)
+            await self._run_work(method)
         # 轮询步骤的任何异常都转成「失败并安排下次重试」，不允许冒泡终止循环。
         except Exception as error:  # noqa: BLE001 - 异常即失败事实
             now = _aware_utc(self._clock())
@@ -1113,14 +1144,15 @@ class AnimeUpdateCoordinator:
             self.store.record_poll(
                 kind,
                 success=False,
-                next_run_at=int(now.timestamp() + delay),
+                next_run_at=ceil(now.timestamp() + delay),
                 error_code=_error_code(error),
                 now=now,
             )
             logger.warning(
-                "[anime_push.refresh] 刷新失败 kind=%s error=%s",
+                "[anime_push.refresh] 刷新失败 kind=%s error=%s retry_in=%.1fs",
                 kind,
                 _error_code(error),
+                delay,
             )
             return delay
         now = _aware_utc(self._clock())
@@ -1137,15 +1169,6 @@ class AnimeUpdateCoordinator:
             now=now,
         )
         return delay
-
-
-async def _run_sync_to_completion(method: Callable[[], None]) -> None:
-    work = asyncio.create_task(asyncio.to_thread(method))
-    try:
-        await asyncio.shield(work)
-    except asyncio.CancelledError:
-        await work
-        raise
 
 
 def _catalog_records(
@@ -1374,17 +1397,30 @@ def _retry_delay(
     if status in {401, 403}:
         return 24 * 60 * 60
     retry_after = getattr(error, "retry_after_seconds", None)
-    if status == 429 and isinstance(retry_after, (int, float)) and retry_after >= 0:
-        return float(retry_after)
+    if (
+        status in {429, 503}
+        and isinstance(retry_after, (int, float))
+        and not isinstance(retry_after, bool)
+        and 0 <= retry_after <= 86_400
+    ):
+        # 即使上游持续给出 Retry-After: 0，也不能让后台轮询空转。
+        return max(1.0, float(retry_after))
     base = min(BASE_RETRY_SECONDS * 2 ** min(failure_count, 5), MAX_RETRY_SECONDS)
     return max(1.0, jitter(float(base)))
 
 
-def _is_auth_or_rate_limit(error: BaseException) -> bool:
-    return getattr(error, "status_code", None) in {401, 403, 429}
+def _should_stop_batch(error: BaseException) -> bool:
+    """整条链路故障时停止本轮，单个条目错误仍隔离处理。"""
+
+    return isinstance(error, ApiError) and (
+        error.network_error is not None
+        or error.status_code in {401, 403, 429, 502, 503, 504}
+    )
 
 
 def _error_code(error: BaseException) -> str:
+    if isinstance(error, ApiError) and error.network_error:
+        return error.network_error
     status = getattr(error, "status_code", None)
     if isinstance(status, int):
         return f"http_{status}"
