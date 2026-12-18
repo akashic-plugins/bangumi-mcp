@@ -175,7 +175,8 @@ def test_status_write_only_sends_collection_type() -> None:
             },
             "params": None,
             "json": {"type": 3},
-            "timeout": (3.05, 15.0),
+            "timeout": (12.0, 15.0),
+            "allow_redirects": False,
         }
     ]
     assert "ep_status" not in session.calls[0]["json"]
@@ -317,3 +318,13 @@ def test_api_errors_redact_token_even_if_remote_echoes_it() -> None:
 
     assert token not in str(caught.value)
     assert "[REDACTED]" in str(caught.value)
+
+
+@pytest.mark.parametrize("content", [b"", b"null"])
+def test_empty_successful_read_is_not_mistaken_for_missing_collection(
+    content: bytes,
+) -> None:
+    response = FakeResponse(200)
+    response.content = content
+    with pytest.raises(BangumiApiError):
+        client(FakeSession(response)).get_collection("tester", 42)

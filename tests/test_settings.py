@@ -344,8 +344,9 @@ def test_configure_rejects_unknown_arguments(
     recorder = _HostRecorder(data_dir)
     _install_fake_host(monkeypatch, recorder)
 
-    with pytest.raises(BangumiConfigError, match="未知参数"):
+    with pytest.raises(BangumiConfigError, match="未知参数") as error:
         _run_configure(["--access-token", "leak"], workspace=tmp_path)
+    assert "leak" not in str(error.value)
 
 
 def test_configure_plain_mode_reads_no_legacy_file(

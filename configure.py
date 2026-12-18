@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Bangumi 插件的显式配置程序。
 
-只有用户显式运行 ``main.py setup`` 时，宿主才会在插件根目录下用固定 Python
-环境执行本文件；正常加载、候选装配和换代都不运行它。
+在宿主目录运行插件命令。只需配置 Bangumi 时，也可在 Akashic 设置页完成。
+放送提醒等高级选项由本命令从环境变量写入。
 
 用法::
 
-    python configure.py              # 从环境变量写入固定配置
-    python configure.py --upgrade    # 把旧 config.local.toml 转成固定配置
+    python main.py bangumi-configure
+    python main.py bangumi-configure --upgrade
 
 普通模式读取下列环境变量，不接受命令行明文凭据（命令行会进入进程列表）：
 
@@ -75,7 +75,7 @@ def main(
         print(__doc__)
         return 0
     if args and args != ["--upgrade"]:
-        raise BangumiConfigError(f"未知参数: {args}")
+        raise BangumiConfigError("未知参数，请查看 bangumi-configure --help")
 
     from agent.plugin_composition.config_input import (
         load_config,

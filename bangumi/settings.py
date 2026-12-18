@@ -1,9 +1,8 @@
 """插件配置的固定输入契约与旧 TOML 转换。
 
-V3 底座不读取模块级配置类，也不读旧 ``config.local.toml``。插件自己解释
-``config.input.json`` 的固定映射，并用显式 ``configure.py --upgrade`` 转换旧格式。
-本模块只做纯解析与纯转换，不读写文件、不接触宿主 SDK；落盘由 ``configure.py``
-调用宿主的 ``save_config`` / ``save_credential`` / ``upgrade_config`` 完成。
+插件解析宿主提供的固定配置映射，旧 ``config.local.toml`` 通过
+``main.py bangumi-configure --upgrade`` 显式转换。设置表单和配置命令
+共用这里的校验规则，凭据与配置由宿主接口保存。
 """
 
 from __future__ import annotations
@@ -55,7 +54,7 @@ class BangumiConfigError(ValueError):
 
 @dataclass(frozen=True)
 class AnimePushSettings:
-    """放送提醒的纯配置；V3 目前只保留抓取与手动查询，不自动投递。"""
+    """放送提醒的抓取、时间显示和作品映射设置。"""
 
     enabled: bool = False
     notify_before_minutes: int = 0

@@ -1,36 +1,67 @@
-"""对真实宿主的契约校验：加载、key 身份、结果值类型、告警桥 lifecycle。
-
-与 `test_target_contract.py` 的分工：
-
-- `test_target_contract.py` 只检查**本仓库声明的形状**，任何环境都能跑；
-- 本模块把形状放进**真实宿主**里验证，包括用宿主自己的加载器导入 `plugin.py`、
-  用宿主的 `ServiceKey` 比较 key 身份、用宿主的 `coerce_result` 校验工具结果。
-
-没有宿主源码时整模块跳过（见 `tests/_host.py`），不会让插件仓库的 CI 判红。
-"""
+"""使用真实 Akashic Core 和官方插件校验制品、服务、工具结果与告警桥生命周期。"""
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import inspect
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 
-from tests._host import import_host, requires_host
+from tests._host import REPO, ROOTS, host_roots, import_host, provider_contract
 
-REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "plugin.py"
 
 NOW = datetime(2026, 9, 16, 12, 0, tzinfo=timezone.utc)
 
-pytestmark = requires_host
+
+@pytest.fixture(autouse=True)
+def _isolate_host_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AKASHIC_PLUGIN_HOME", str(tmp_path / "plugin-home"))
 
 
-def _host_module(name: str) -> object:
-    return import_host(name)
+@pytest.mark.parametrize("variable", ["AKASHIC_AGENT_ROOT", "AKASHIC_PLUGINS_ROOT"])
+def test_invalid_checkout_never_falls_back(
+    variable: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(variable, str(tmp_path))
+    with pytest.raises(ImportError, match=variable):
+        host_roots()
+
+
+def test_host_accepts_runtime_sources_and_dependencies(tmp_path: Path) -> None:
+    """只复制发布所需文件，隔离开发虚拟环境及 CI 检出的上游源码。"""
+
+    source = tmp_path / "source"
+    source.mkdir()
+    for path in (PLUGIN, REPO / "configure.py", *REPO.glob("requirements*.txt")):
+        shutil.copyfile(path, source / path.name)
+    for directory in ("bangumi", "skills"):
+        shutil.copytree(
+            REPO / directory,
+            source / directory,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"),
+        )
+
+    check_source = import_host("agent.plugins.input_preparation").check_plugin_source
+    if "enforce_drain_safety" in inspect.signature(check_source).parameters:
+        check_source(source, enforce_drain_safety=True)
+    else:
+        check_source(source)  # 旧版 Core 只有编译检查。
+    manifest = import_host("agent.plugins.static_manifest").load_static_plugin_manifest(
+        source
+    )
+    assert manifest.name == "bangumi" and manifest.api_version == 3
+    assert manifest.entrypoints == (("bangumi-configure", "configure.main"),)
+    assert manifest.python == ()
+    runtime = import_host("agent.plugins.python_environment").inprocess_runtime(source)
+    assert runtime is not None and runtime.requirements == "requirements.inprocess.txt"
 
 
 # ---------------------------------------------------------------------------
@@ -78,31 +109,26 @@ def test_plugin_inject_uses_keys_the_host_actually_provides() -> None:
     composition = import_host("agent.plugin_composition")
     tools_contract = import_host("plugins.tools.contract")
     assets_contract = import_host("plugins.assets.contract")
-    timer_contract = import_host("plugins.timer.contract")
+    timer_contract = provider_contract("timer")
+    if timer_contract is None:
+        # 仅旧版合仓 Core 单独检出时，允许通过发行清单校验 timer。
+        (root,) = ROOTS
+        bundles = import_host("agent.plugins.bundles")
+        base = bundles.load_bundle(root / "bundles" / "base.toml")
+        assert any(row.plugin == "timer@release" and not row.disabled for row in base)
+        timer_key = composition.ServiceKey("timers.v1")
+    else:
+        timer_key = timer_contract.TIMERS
 
     host_keys = {
         "tools.v1": tools_contract.TOOLS,
         "assets.installed.v1": assets_contract.INSTALLED_ASSETS,
         "core.credentials": composition.CREDENTIALS,
-        "timers.v1": timer_contract.TIMERS,
+        "timers.v1": timer_key,
     }
     injected = {key.name: key for key in module.__dict__["inject"]}  # type: ignore[index]
 
-    unknown = set(injected) - set(host_keys)
-    assert unknown == set(), f"inject 里有宿主不提供的 key: {unknown}"
-    for name, host_key in host_keys.items():
-        if name in injected:
-            assert injected[name] == host_key, f"{name} 与宿主 ServiceKey 不相等"
-
-
-def test_optional_eventmail_keys_match_the_provider() -> None:
-    """文档 4.2 / 4.5：eventmail v2 的两个可选 key 必须与提供方一致。"""
-
-    contract = import_host("plugins.eventmail.contract")
-    from bangumi import _host_contract as local
-
-    assert local.ALERT_SOURCE == contract.EVENTMAIL_ALERT_SOURCE
-    assert local.CONTEXT_SOURCE == contract.EVENTMAIL_CONTEXT_SOURCE
+    assert injected == host_keys
 
 
 # ---------------------------------------------------------------------------
@@ -148,8 +174,12 @@ def test_host_rejects_the_old_stub_result() -> None:
         outcome: str
         parts: tuple[object, ...]
 
-    with pytest.raises(TypeError):
-        api.coerce_result(_LegacyResult("success", (_LegacyTextPart("hi"),)))
+    part = _LegacyTextPart("hi")
+    with pytest.raises((TypeError, AttributeError)) as rejected:
+        api.coerce_result(_LegacyResult("success", (part,)))
+    if isinstance(rejected.value, AttributeError):
+        # 新版在构造 Result 前先按 kind 规范化文本。
+        assert rejected.value.obj is part and rejected.value.name == "kind"
 
 
 # ---------------------------------------------------------------------------
@@ -159,8 +189,6 @@ def test_host_rejects_the_old_stub_result() -> None:
 
 def test_host_register_accepts_every_keyword_the_plugin_passes() -> None:
     """文档 3.3 / 4.4：宿主删了 risk，我们不能再传，也不能少传必需项。"""
-
-    import inspect
 
     contract = import_host("plugins.tools.contract")
     parameters = set(inspect.signature(contract.ToolCatalog.register).parameters)
@@ -186,19 +214,164 @@ def test_declared_tools_can_be_registered_against_the_host_validator() -> None:
 
 
 # ---------------------------------------------------------------------------
-# eventmail v2：async + close 的真实形状
+# 值班和旧版 eventmail 的真实接口
 # ---------------------------------------------------------------------------
 
 
-def test_host_eventmail_source_is_async_and_closable() -> None:
-    """文档 4.5：v2 的 report/status 是 async，且 binding 有 close()。"""
+def test_watch_event_key_and_emit_signature() -> None:
+    from bangumi_test_plugin.bangumi._host_contract import WATCH_EVENTS, WatchEvents
 
-    import inspect
+    assert WATCH_EVENTS.name == "watch.events.v1"
+    assert inspect.iscoroutinefunction(WatchEvents.emit)
+    contract = provider_contract("watch")
+    if contract is not None:
+        assert WATCH_EVENTS == contract.WATCH_EVENTS
+        assert inspect.iscoroutinefunction(contract.WatchEvents.emit)
+        inspect.signature(contract.WatchEvents.emit).bind(
+            None, "bangumi", title="标题", text="内容", key="episode:1007", at=NOW
+        )
 
-    contract = import_host("plugins.eventmail.contract")
 
+def test_optional_eventmail_contract(tmp_path: Path) -> None:
+    """旧宿主校验 v2 合同，已移除 eventmail 的宿主校验可选桥不阻塞运行。"""
+
+    contract = provider_contract("eventmail")
+    if contract is None:
+        asyncio.run(_check_missing_eventmail(tmp_path))
+        return
+
+    module = _load_plugin_as_host_module()
+    assert module.ALERT_SOURCE == contract.EVENTMAIL_ALERT_SOURCE
+    assert module.CONTEXT_SOURCE == contract.EVENTMAIL_CONTEXT_SOURCE
     assert inspect.iscoroutinefunction(contract.BoundAlertSource.report)
     assert inspect.iscoroutinefunction(contract.BoundAlertSource.status)
     assert inspect.iscoroutinefunction(contract.BoundContextSource.report)
     assert hasattr(contract.BoundAlertSource, "close")
     assert hasattr(contract.BoundContextSource, "close")
+
+
+async def _check_missing_eventmail(tmp_path: Path) -> None:
+    from bangumi_test_plugin.bangumi._host_contract import WatchEvents
+
+    module = _load_plugin_as_host_module()
+    composition = import_host("agent.plugin_composition")
+    root = composition.CompositionRoot("bangumi-without-eventmail")
+    runtime = module.BangumiRuntime(
+        settings=module.parse_settings({"access_token": ("test-ref", "rev")}),
+        data_dir=tmp_path,
+    )
+
+    async def register(ctx: object) -> None:
+        await ctx.effect(lambda: runtime.aclose, label="bangumi-runtime")
+        await module._register_alert_bridge(ctx, runtime)
+
+    try:
+        parent = await root.mount(register, name="bangumi")
+        assert parent.state == composition.FiberState.ACTIVE
+        bridge = next(f for f in root.fibers() if f.name == "bangumi-alert-bridge")
+        assert not bridge.required_for_readiness
+        assert bridge.state == composition.FiberState.PENDING
+        assert set(bridge.missing_services) == {
+            "eventmail.alert_source.v2",
+            "eventmail.context_source.v2",
+        }
+        assert await runtime.sync_pending_alerts() == {"reported": 0, "acknowledged": 0}
+
+        # 在真实依赖图中动态挂载和撤下值班服务，主插件始终可用。
+        watch = next(f for f in root.fibers() if f.name == "bangumi-watch-bridge")
+        assert not watch.required_for_readiness
+        assert watch.state == composition.FiberState.PENDING
+        events = AsyncMock(spec_set=WatchEvents)
+        provider = await root.context.provide(module.WATCH_EVENTS, events)
+        assert watch.state == composition.FiberState.ACTIVE
+        assert runtime._watch is not None
+        await provider.aclose()
+        assert runtime._watch is None
+        assert parent.state == composition.FiberState.ACTIVE
+        events.emit.assert_not_awaited()
+    finally:
+        await root.dispose()
+
+
+def test_watching_count_through_official_tool_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真实工具注册、凭据作用域与结果转换，只在 HTTP 发送边界替换响应。"""
+
+    from unittest.mock import Mock
+
+    import requests
+    from agent.plugin_composition import CompositionRoot, CredentialRef, PluginRuntime
+    from agent.plugin_composition.credentials import (
+        CredentialClients,
+        ProviderClientFactory,
+    )
+    from plugins.assets.plugin import Assets
+    from plugins.tools.contract import tool_key
+    from plugins.tools.plugin import ToolCatalog
+
+    from tests.test_apply_registration import _stub_api
+
+    plugin = _load_plugin_as_host_module()
+    owner = "bangumi@github"
+    ref = CredentialRef(("test-only", "rev"))
+    runtime = PluginRuntime(
+        owner,
+        "catalog",
+        REPO,
+        tmp_path / "plugin-data" / "bangumi-github",
+        tmp_path,
+        {"access_token": ref},
+    )
+    factory = Mock(spec=ProviderClientFactory)
+    lease = factory.create.return_value
+    lease.credential = Mock(return_value="fixture")
+    requests_seen = []
+
+    def request(_session, method, url, **options):
+        assert method == "GET"
+        assert options["headers"]["Authorization"] == "Bearer fixture"
+        requests_seen.append((url, options["params"]))
+        payload = _stub_api(url.removeprefix("https://api.bgm.tv"))
+        if url.endswith("/collections"):
+            payload.update(total=6, limit=1)
+        return Mock(status_code=200, json=Mock(return_value=payload))
+
+    monkeypatch.setattr(requests.Session, "request", request)
+
+    async def exercise() -> None:
+        root = CompositionRoot("catalog")
+        tools = ToolCatalog(root.context, Mock())
+        try:
+            await root.context.provide(plugin.TOOLS, tools)
+            await root.context.provide(plugin.INSTALLED_ASSETS, Assets(root.context))
+            await root.context.provide(
+                plugin.CREDENTIALS, CredentialClients({owner: factory})
+            )
+            await root.context.provide(plugin.TIMERS, Mock())
+            parent = await root.mount(
+                plugin.apply, name="bangumi", inject=plugin.inject, runtime=runtime
+            )
+            assert parent.state.name == "ACTIVE"
+            factory.create.assert_not_called()
+            tool = root.context.require(tool_key("count_collections"))
+            async with tools.open({"tool": tool.description, "prepare": None}) as bound:
+                args = await bound.prepare(
+                    {"subject_type": "anime", "status": "watching"}
+                )
+                result = await bound.invoke("count", args)
+            assert result.outcome == "success", result.parts
+            assert '"total":6' in result.parts[0].value
+            factory.create.assert_awaited_once_with({"access_token": ref})
+            lease.aclose.assert_awaited_once()
+        finally:
+            await root.dispose()
+
+    asyncio.run(exercise())
+    assert requests_seen == [
+        ("https://api.bgm.tv/v0/me", None),
+        (
+            "https://api.bgm.tv/v0/users/tester/collections",
+            {"type": 3, "subject_type": 2, "limit": 1, "offset": 0},
+        ),
+    ]

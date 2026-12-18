@@ -1,4 +1,4 @@
-"""告警桥：eventmail v2 的两个来源端口。
+"""值班事件和旧版 eventmail v2 告警桥。
 
 v2 相对 v1 的三处变化决定了本文件的形状（见 docs/design/plugin-contract-refresh.md 4.5）：
 
@@ -14,19 +14,25 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TypeVar
+from unittest.mock import AsyncMock
 
 import pytest
+from bangumi_test_plugin.bangumi._host_contract import WatchEvents
 from bangumi_test_plugin.bangumi.alert_source import (
     CONTEXT_TTL,
     SOURCE_ID,
     TERMINAL_STATUSES,
     AlertBinding,
     BangumiAlertBridge,
+    WatchAlertBridge,
 )
-from bangumi_test_plugin.bangumi.anime_updates import AnimeUpdateStore
+from bangumi_test_plugin.bangumi.anime_updates import (
+    RECOVERY_WINDOW_SECONDS,
+    AnimeUpdateStore,
+)
 
 NOW = datetime(2026, 9, 16, 12, 0, tzinfo=timezone.utc)
 
@@ -100,8 +106,11 @@ class _Store:
         self.acked: list[list[str]] = []
 
     def fetch_pending(self, offset: int, limit: int) -> list[dict[str, object]]:
-        del offset, limit
-        return list(self.rows)
+        return self.rows[offset : offset + limit]
+
+    def fetch_recent_pending(self, now: datetime, limit: int) -> list[dict[str, object]]:
+        del now
+        return self.rows[:limit]
 
     def acknowledge(self, event_ids: list[str], now: datetime) -> int:
         del now
@@ -119,6 +128,50 @@ def _binding(
     alerts = _BoundRecorder(statuses=statuses)
     contexts = _BoundRecorder()
     return AlertBinding(alerts=alerts, contexts=contexts), alerts, contexts
+
+
+def test_watch_reports_only_the_event_fields_and_acks_on_receipt() -> None:
+    store = _Store([{**EVENT, "private": "not for watch"}])
+    events = AsyncMock(spec_set=WatchEvents)
+    events.emit.return_value = "e1"
+    bridge = WatchAlertBridge(store=store, events=events)
+
+    assert run(bridge.tick(NOW)) == {"reported": 1, "acknowledged": 1}
+    assert run(bridge.tick(NOW)) == {"reported": 0, "acknowledged": 0}
+    events.emit.assert_awaited_once_with(
+        "bangumi", title=EVENT["title"], text=EVENT["content"], key="episode:1007", at=NOW
+    )
+    assert store.acked == [["episode:1007"]]
+
+
+@pytest.mark.parametrize("receipt", [None, 42, "", "   "])
+def test_watch_keeps_event_pending_without_a_valid_receipt(receipt: object) -> None:
+    store = _Store([dict(EVENT)])
+    events = AsyncMock(spec_set=WatchEvents)
+    events.emit.return_value = receipt
+
+    with pytest.raises(RuntimeError, match="事件编号"):
+        run(WatchAlertBridge(store, events).tick(NOW))
+    assert store.acked == []
+    assert store.rows == [EVENT]
+
+
+def test_watch_retries_only_unconfirmed_events_with_the_same_key() -> None:
+    store = _Store([dict(EVENT), {**EVENT, "event_id": "episode:1008"}])
+    events = AsyncMock(spec_set=WatchEvents)
+    events.emit.side_effect = ["e1", TimeoutError(), "e2"]
+
+    with pytest.raises(TimeoutError):
+        run(WatchAlertBridge(store, events).tick(NOW))
+    assert store.acked == [["episode:1007"]]
+    # 回执丢失后即使重新装载插件，值班也可以按相同来源和 key 去重。
+    run(WatchAlertBridge(store, events).tick(NOW + timedelta(minutes=1)))
+    assert [(call.args[0], call.kwargs["key"]) for call in events.emit.await_args_list] == [
+        ("bangumi", "episode:1007"),
+        ("bangumi", "episode:1008"),
+        ("bangumi", "episode:1008"),
+    ]
+    assert store.acked == [["episode:1007"], ["episode:1008"]]
 
 
 # ---------------------------------------------------------------------------
@@ -276,9 +329,8 @@ def test_source_id_can_be_rebound_after_release() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_bridge_works_against_the_real_store(tmp_path: Path) -> None:
-    """用真实事件库跑一遍：真实 fetch_pending 与 acknowledge 语义。"""
-
+@pytest.fixture
+def pending_store(tmp_path: Path) -> AnimeUpdateStore:
     store = AnimeUpdateStore(tmp_path / "anime_updates.db")
     store.initialize()
     with store._transaction() as connection:  # 测试直接种一行
@@ -305,10 +357,11 @@ def test_bridge_works_against_the_real_store(tmp_path: Path) -> None:
             INSERT INTO schedules(
                 episode_id, subject_id, media_id, episode_number, airing_at,
                 notify_at, mapping_fingerprint, state, created_at, updated_at
-            ) VALUES (1007, 42, 154587, 7, 1000, 1000, 'fingerprint',
+            ) VALUES (1007, 42, 154587, 7, ?, ?, 'fingerprint',
                       'pending', '2026-09-16T00:00:00+00:00',
                       '2026-09-16T00:00:00+00:00')
-            """
+            """,
+            (int(NOW.timestamp()), int(NOW.timestamp())),
         )
         connection.execute(
             """
@@ -318,7 +371,42 @@ def test_bridge_works_against_the_real_store(tmp_path: Path) -> None:
             """,
             ('{"event_id":"episode:1007","title":"t"}',),
         )
+    return store
 
+
+@pytest.mark.parametrize("seconds", [-1, RECOVERY_WINDOW_SECONDS + 1])
+def test_watch_preserves_reminders_outside_the_window(
+    pending_store: AnimeUpdateStore, seconds: int
+) -> None:
+    events = AsyncMock(spec_set=WatchEvents)
+    bridge = WatchAlertBridge(store=pending_store, events=events)
+    outside = NOW + timedelta(seconds=seconds)
+
+    assert run(bridge.tick(outside)) == {"reported": 0, "acknowledged": 0}
+    events.emit.assert_not_awaited()
+    assert [row["event_id"] for row in pending_store.fetch_pending(0, 50)] == ["episode:1007"]
+
+
+@pytest.mark.parametrize("seconds", [0, RECOVERY_WINDOW_SECONDS])
+def test_watch_acks_a_recent_reminder_in_the_real_store(
+    pending_store: AnimeUpdateStore, seconds: int
+) -> None:
+    events = AsyncMock(spec_set=WatchEvents)
+    events.emit.return_value = "e1"
+    bridge = WatchAlertBridge(store=pending_store, events=events)
+    boundary = NOW + timedelta(seconds=seconds)
+
+    assert run(bridge.tick(boundary)) == {"reported": 1, "acknowledged": 1}
+    events.emit.assert_awaited_once_with(
+        "bangumi", title="t", text="", key="episode:1007", at=boundary
+    )
+    assert pending_store.fetch_pending(0, 50) == []
+
+
+def test_bridge_works_against_the_real_store(pending_store: AnimeUpdateStore) -> None:
+    """用真实事件库跑一遍：真实 fetch_pending 与 acknowledge 语义。"""
+
+    store = pending_store
     binding, alerts, contexts = _binding()
     bridge = BangumiAlertBridge(store=store, binding=binding)
 

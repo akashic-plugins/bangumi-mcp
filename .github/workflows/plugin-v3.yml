@@ -18,21 +18,33 @@ jobs:
         with:
           repository: kachofugetsu09/akashic-agent
           path: .cache/akashic-agent
+          persist-credentials: false
+      - name: Read the official plugins revision selected by Core
+        id: official
+        run: |
+          ref=$(cat .cache/akashic-agent/OFFICIAL_REF)
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: kachofugetsu09/akashic-plugins
+          ref: ${{ steps.official.outputs.ref }}
+          path: .cache/akashic-plugins
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: |
             .cache/akashic-agent/requirements.txt
-            .cache/akashic-agent/requirements-dev.txt
-            requirements.txt
+            requirements.inprocess.txt
             requirements-dev.txt
       - name: Install dependencies
         # 工具结果使用 plugins.ledger.contract.ContentPart，测试需要真实宿主；
         # 同时装本仓库的 dev 依赖，避免 pytest 版本随宿主漂移。
         run: |
-          pip install -r .cache/akashic-agent/requirements.txt
-          pip install -r requirements.txt -r requirements-dev.txt
+          python -m pip install -r .cache/akashic-agent/requirements.txt \
+            -r requirements.inprocess.txt -r requirements-dev.txt
       - name: Check pytest version matches this repo
         # 宿主 dev 依赖是 pytest>=9；本仓库锁 8.4.2，必须以后者为准。
         run: |
@@ -55,4 +67,5 @@ jobs:
       - name: Run tests
         env:
           AKASHIC_AGENT_ROOT: ${{ github.workspace }}/.cache/akashic-agent
+          AKASHIC_PLUGINS_ROOT: ${{ github.workspace }}/.cache/akashic-plugins
         run: pytest

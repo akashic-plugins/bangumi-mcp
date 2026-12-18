@@ -4,7 +4,7 @@
 运行时 ServiceKey 由同名 key 的动态绑定识别，因此这里声明的 key 名必须与宿主一致：
 
 - ``tools.v1``：``plugins.tools`` 提供的工具目录 owner。
-- ``core.installed_assets.v1``：``assets`` provider 提供的固定代码资产注册表。
+- ``assets.installed.v1``：``assets`` provider 提供的固定代码资产注册表。
 
 只有宿主 SDK 不可用时才回退到最小 key 容器；离线测试用这个回退加载 plugin.py，
 不需要伪造 `agent` 包。真实运行时始终走宿主的 ``ServiceKey``。
@@ -12,12 +12,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Generic, Literal, Protocol, TypeVar
+from typing import Any, Generic, Literal, Protocol, TypeVar
 
 try:  # 宿主运行时提供。
     from agent.plugin_composition import Context, CredentialRef, Effect, ServiceKey
@@ -65,13 +66,13 @@ _TOOL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 class ContentPart(Protocol):
-    """工具结果正文片段；宿主按 ``type`` 解释。"""
+    """与账本的 ContentPart(kind, value) 保持一致。"""
 
     @property
-    def type(self) -> str: ...
+    def kind(self) -> str: ...
 
     @property
-    def text(self) -> str: ...
+    def value(self) -> object: ...
 
 
 class ToolResult(Protocol):
@@ -176,7 +177,7 @@ class InstalledAsset(Protocol):
 
 
 class InstalledAssets(Protocol):
-    """``core.installed_assets.v1`` 的只读目录与登记入口。"""
+    """``assets.installed.v1`` 的只读目录与登记入口。"""
 
     def __call__(self) -> tuple[InstalledAsset, ...]: ...
 
@@ -223,9 +224,23 @@ class TimerHandle(Protocol):
 
 
 class PluginTimers(Protocol):
-    """``core.timers`` 的一次性定时入口；candidate 期登记会失败。"""
+    """``timers.v1`` 的一次性定时入口；candidate 期登记会失败。"""
 
     def schedule(self, deadline: datetime) -> TimerHandle: ...
+
+
+class WatchEvents(Protocol):
+    """值班按来源和 key 去重，接收成功后返回事件编号。"""
+
+    async def emit(
+        self,
+        source: str,
+        *,
+        title: str,
+        text: str,
+        at: datetime,
+        key: str,
+    ) -> str: ...
 
 
 class BoundAlertSource(Protocol):
@@ -295,6 +310,10 @@ class PluginContext(Protocol):
 
     async def on(self, key: object, listener: object) -> Effect: ...
 
+    async def spawn(
+        self, coroutine: Coroutine[Any, Any, None], *, name: str
+    ) -> asyncio.Task[None]: ...
+
     async def inject(
         self,
         dependencies: object,
@@ -310,6 +329,7 @@ TOOLS = ServiceKey[ToolCatalogService](TOOLS_SERVICE_NAME)
 INSTALLED_ASSETS = ServiceKey[InstalledAssets](INSTALLED_ASSETS_SERVICE_NAME)
 CREDENTIALS = ServiceKey[CredentialClients](CREDENTIALS_SERVICE_NAME)
 TIMERS = ServiceKey[PluginTimers](TIMERS_SERVICE_NAME)
+WATCH_EVENTS = ServiceKey[WatchEvents]("watch.events.v1")
 
 # eventmail 是第一方插件提供的告警/上下文邮箱；外部插件通过它的公开 key 接入。
 ALERT_SOURCE = ServiceKey[AlertSourceServices]("eventmail.alert_source.v2")
@@ -339,6 +359,7 @@ __all__ = [
     "TIMERS_SERVICE_NAME",
     "TOOLS",
     "TOOLS_SERVICE_NAME",
+    "WATCH_EVENTS",
     "AlertSourceServices",
     "BoundAlertSource",
     "BoundContextSource",
@@ -364,5 +385,6 @@ __all__ = [
     "ToolRef",
     "ToolResult",
     "ToolView",
+    "WatchEvents",
     "tool_name_error",
 ]

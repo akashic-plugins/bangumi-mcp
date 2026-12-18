@@ -1,7 +1,7 @@
-"""放送事件到 eventmail 的投递桥。
+"""将本地放送提醒交给值班，兼容旧版 eventmail。
 
-V3 里外部插件不能自己推送消息，但第一方 ``eventmail`` 插件提供了公开的告警
-邮箱，``wake`` 插件会以 ``owner="alert"`` 流程消费它并投递用户可见消息。
+值班收到事件并返回编号后，插件即可确认本地事件。是否通知用户由值班决定。
+旧版 ``eventmail`` 则由 ``wake`` 插件消费，需要等到投递终态再确认。
 
 关键约束（已核实）：Wake 的 alert 阶段只把 ``Request.alert_ref``（三个标识）
 放进上下文，**告警 payload 本身不渲染**；模型能看到的是
@@ -19,8 +19,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Protocol
 
-from ._host_contract import BoundAlertSource, BoundContextSource
+from ._host_contract import BoundAlertSource, BoundContextSource, WatchEvents
 
 SOURCE_ID = "bangumi"
 
@@ -29,6 +30,45 @@ TERMINAL_STATUSES = frozenset({"delivered", "skipped", "expired"})
 
 # 上下文在告警后保留的窗口；到期后 active_context 自行忽略，无需手动清理。
 CONTEXT_TTL = timedelta(hours=24)
+
+
+class _EventStore(Protocol):
+    def fetch_pending(self, offset: int, limit: int) -> list[dict[str, object]]: ...
+
+    def fetch_recent_pending(
+        self, now: datetime, limit: int
+    ) -> list[dict[str, object]]: ...
+
+    def acknowledge(self, event_ids: list[str], now: datetime) -> int: ...
+
+
+@dataclass
+class WatchAlertBridge:
+    """用稳定的章节事件 ID 投递。若回执或本地确认失败，下一轮用相同 key 重交。"""
+
+    store: _EventStore
+    events: WatchEvents
+    batch_size: int = 50
+
+    async def tick(self, now: datetime) -> dict[str, int]:
+        acknowledged = 0
+        pending = self.store.fetch_recent_pending(now, self.batch_size)
+        for payload in _pending(pending):
+            event_id = _event_id(payload)
+            title = payload.get("title", "")
+            text = payload.get("content", "")
+            if not isinstance(title, str) or not isinstance(text, str) or not (
+                title.strip() or text.strip()
+            ):
+                raise RuntimeError("放送事件标题或正文无效")
+            receipt = await self.events.emit(
+                SOURCE_ID, title=title, text=text, key=event_id, at=now
+            )
+            if not isinstance(receipt, str) or not receipt.strip():
+                raise RuntimeError("值班未返回事件编号")
+            _acknowledge(self.store, event_id, now)
+            acknowledged += 1
+        return {"reported": acknowledged, "acknowledged": acknowledged}
 
 
 @dataclass
@@ -78,7 +118,7 @@ class AlertBinding:
 class BangumiAlertBridge:
     """把本地 pending 事件同步进 eventmail，并确认已投递的事件。"""
 
-    store: object
+    store: _EventStore
     binding: AlertBinding
     batch_size: int = 50
     _reported: set[str] = field(default_factory=set, repr=False)
@@ -86,13 +126,14 @@ class BangumiAlertBridge:
     async def tick(self, now: datetime) -> dict[str, int]:
         """上报尚未上报的事件，确认已到终态的事件。"""
 
-        pending = _pending(self.store, self.batch_size)
+        pending = _pending(self.store.fetch_pending(0, self.batch_size))
         reported = 0
         acknowledged = 0
         for payload in pending:
             event_id = _event_id(payload)
             if await self.binding.is_terminal(payload):
-                self._acknowledge(event_id, now)
+                _acknowledge(self.store, event_id, now)
+                self._reported.discard(event_id)
                 acknowledged += 1
                 continue
             if event_id in self._reported:
@@ -102,15 +143,14 @@ class BangumiAlertBridge:
             reported += 1
         return {"reported": reported, "acknowledged": acknowledged}
 
-    def _acknowledge(self, event_id: str, now: datetime) -> None:
-        self._reported.discard(event_id)
-        count = self.store.acknowledge([event_id], now)  # type: ignore[attr-defined]
-        if count != 1:
-            raise RuntimeError(f"放送事件确认失败: {event_id}")
+
+def _acknowledge(store: _EventStore, event_id: str, now: datetime) -> None:
+    count = store.acknowledge([event_id], now)
+    if count != 1:
+        raise RuntimeError(f"放送事件确认失败: {event_id}")
 
 
-def _pending(store: object, limit: int) -> Sequence[Mapping[str, object]]:
-    rows = store.fetch_pending(0, limit)  # type: ignore[attr-defined]
+def _pending(rows: object) -> Sequence[Mapping[str, object]]:
     if not isinstance(rows, list):
         raise TypeError("放送事件库返回了非列表快照")
     for row in rows:
@@ -151,4 +191,5 @@ __all__ = [
     "TERMINAL_STATUSES",
     "AlertBinding",
     "BangumiAlertBridge",
+    "WatchAlertBridge",
 ]

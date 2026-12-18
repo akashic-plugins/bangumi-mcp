@@ -18,15 +18,18 @@ from bangumi_test_plugin.bangumi.anime_updates import (
     AnimeUpdateCoordinator,
     AnimeUpdateStore,
 )
+from bangumi_test_plugin.bangumi.settings import AnimePushSettings
+from bangumi_test_plugin.bangumi.transport import cancellation
 
+from tests.test_anime_updates import FakeAniList
 from tests.test_apply_registration import (
     _CONFIG,
     _AssetServiceRecorder,
     _CredentialServiceRecorder,
     _FakeContext,
-    _FakeTimers,
     _ToolServiceRecorder,
 )
+from tests.test_client import FakeResponse, FakeSession, client
 
 
 def _record_sync(syncs: list[int]) -> Callable[[], Awaitable[None]]:
@@ -108,7 +111,122 @@ def test_loop_runs_alert_sync_after_each_due_step() -> None:
     asyncio.run(exercise())
 
     assert coordinator.calls == ["due"]
-    assert syncs, "due 轮询后必须同步一次告警邮箱"
+    assert syncs == [1], "due 轮询后必须同步一次告警邮箱"
+
+
+@pytest.mark.parametrize("initial_due_delay", [0.0, 86_400.0])
+def test_local_alert_sync_continues_during_due_backoff(
+    initial_due_delay: float, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BackoffCoordinator(_FakeCoordinator):
+        async def run_step(self, kind: str) -> float:
+            self.calls.append(kind)
+            return 86_400.0
+
+    coordinator = BackoffCoordinator(
+        {"catalog": 3600.0, "schedule": 3600.0, "due": initial_due_delay}
+    )
+    timers = _BlockingTimers()
+    syncs: list[int] = []
+    loop = AnimeUpdateLoop(
+        coordinator=coordinator,  # type: ignore[arg-type]
+        timers=timers,  # type: ignore[arg-type]
+        alert_sync=_record_sync(syncs),
+    )
+
+    async def exercise() -> None:
+        event_loop = asyncio.get_running_loop()
+        now = event_loop.time()
+        with monkeypatch.context() as patch:
+            patch.setattr(event_loop, "time", lambda: now)
+            await loop.start()
+            try:
+                await asyncio.sleep(0)
+                initial = 1 if initial_due_delay == 0 else 0
+                assert len(syncs) == initial
+                for minute in (1, 2):
+                    assert len(timers.handles) == minute
+                    now += 60
+                    timers.handles[-1]._future.set_result(None)
+                    await asyncio.sleep(0)
+                    assert len(syncs) == initial + minute
+            finally:
+                await loop.stop()
+
+    asyncio.run(exercise())
+    assert coordinator.calls == (["due"] if initial_due_delay == 0 else [])
+    assert all(handle.cleaned for handle in timers.handles)
+
+
+def test_alert_sync_error_does_not_kill_refresh_loop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class TwoDueSteps(_FakeCoordinator):
+        async def run_step(self, kind: str) -> float:
+            self.calls.append(kind)
+            return 0.0 if len(self.calls) == 1 else 60.0
+
+    coordinator = TwoDueSteps({"catalog": 3600.0, "schedule": 3600.0})
+    attempts = 0
+
+    async def exercise() -> None:
+        synced = asyncio.Event()
+
+        async def sync() -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("private error details")
+            synced.set()
+
+        loop = AnimeUpdateLoop(
+            coordinator=coordinator,  # type: ignore[arg-type]
+            timers=_BlockingTimers(),  # type: ignore[arg-type]
+            alert_sync=sync,
+        )
+        await loop.start()
+        try:
+            await asyncio.wait_for(synced.wait(), timeout=2)
+        finally:
+            await loop.stop()
+
+    asyncio.run(exercise())
+    assert coordinator.calls == ["due", "due"]
+    assert "RuntimeError" in caplog.text
+    assert "private error details" not in caplog.text
+
+
+def test_stop_waits_for_current_request_and_skips_next_request(tmp_path: Path) -> None:
+    store = AnimeUpdateStore(tmp_path / "anime_updates.db")
+    stopped: list[bool] = []
+
+    async def exercise() -> None:
+        started = asyncio.Event()
+        event_loop = asyncio.get_running_loop()
+
+        class BlockingSession(FakeSession):
+            def request(self, method: str, url: str, **kwargs: object) -> FakeResponse:
+                signal = cancellation.get()
+                event_loop.call_soon_threadsafe(started.set)
+                stopped.append(signal is not None and signal.wait(timeout=2))
+                return super().request(method, url, **kwargs)
+
+        session = BlockingSession(FakeResponse(200, {"username": "tester"}))
+        coordinator = AnimeUpdateCoordinator(
+            store, client(session), FakeAniList(), AnimePushSettings(enabled=True)
+        )
+        loop = AnimeUpdateLoop(coordinator=coordinator)
+        await loop.start()
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+        finally:
+            await loop.stop()
+        assert stopped == [True]
+        assert len(session.calls) == 1
+        assert store.poll_next_run_at("catalog") == 0
+        assert cancellation.get() is None
+
+    asyncio.run(exercise())
 
 
 def test_loop_skips_alert_sync_without_bridge() -> None:
@@ -164,6 +282,31 @@ def test_loop_stop_is_idempotent() -> None:
     assert coordinator.calls == []
 
 
+def test_unmounting_host_cancels_refresh_and_cleans_timer() -> None:
+    from agent.plugin_composition import RUNTIME_STARTED, CompositionRoot, Context
+
+    timers = _BlockingTimers()
+    coordinator = _FakeCoordinator({"catalog": 60.0, "schedule": 60.0, "due": 60.0})
+    loop = AnimeUpdateLoop(coordinator=coordinator, timers=timers)  # type: ignore[arg-type]
+
+    async def mount(ctx: Context) -> None:
+        await ctx.on(RUNTIME_STARTED, lambda _event: loop.start(ctx))
+
+    async def exercise() -> None:
+        root = CompositionRoot("bangumi-refresh-test")
+        try:
+            await root.mount(mount, name="bangumi")
+            await asyncio.sleep(0)
+            assert len(timers.handles) == 1
+        finally:
+            # 即使插件未注册 runtime.stopping，Fiber 卸载也能独立收束任务。
+            await root.dispose()
+        assert timers.handles[0].cleaned
+        await loop.stop()
+
+    asyncio.run(exercise())
+
+
 def test_loop_refuses_to_start_without_timers() -> None:
     loop = AnimeUpdateLoop(coordinator=_FakeCoordinator())  # type: ignore[arg-type]
 
@@ -188,8 +331,6 @@ def test_coordinator_exposes_public_step_api(tmp_path: Path) -> None:
 
     class _AniList:
         pass
-
-    from bangumi_test_plugin.bangumi.settings import AnimePushSettings
 
     coordinator = AnimeUpdateCoordinator(
         store,
@@ -218,7 +359,7 @@ def _run_apply(
     credentials = _CredentialServiceRecorder(
         {"bangumi-token": "secret", "anilist-token": "anilist"}
     )
-    timers = _FakeTimers()
+    timers = _BlockingTimers()
     ctx = _FakeContext(
         config=config,
         data_root=tmp_path,
@@ -230,7 +371,7 @@ def _run_apply(
         },
     )
     monkeypatch.setattr(
-        "bangumi.client.BangumiClient._request_json",
+        "bangumi_test_plugin.bangumi.client.BangumiClient._request_json",
         lambda self, method, path, **kwargs: _stub_api(path),
     )
     asyncio.run(plugin.apply(ctx))  # type: ignore[arg-type]
@@ -244,8 +385,15 @@ def test_apply_registers_refresh_lifecycle_only_when_enabled(
     disabled, _ = _run_apply(tmp_path, monkeypatch, config=_CONFIG)
 
     assert disabled.listeners == []
-    # 桥在两边都注册：已有 pending 事件仍应能被投递。
-    assert [name for _, _, name in disabled.optional] == ["bangumi-alert-bridge"]
+    optional = {
+        "bangumi-settings": ["plugin_settings.forms.v1", "core.plugin_config.v1"],
+        "bangumi-onboarding": [
+            "plugin_settings.forms.v1", "core.plugin_config.v1", "onboarding.steps.v1",
+        ],
+        "bangumi-watch-bridge": ["watch.events.v1"],
+        "bangumi-alert-bridge": ["eventmail.alert_source.v2", "eventmail.context_source.v2"],
+    }
+    assert "bangumi-runtime" in disabled.cleanups
 
     enabled, _ = _run_apply(
         tmp_path,
@@ -263,13 +411,10 @@ def test_apply_registers_refresh_lifecycle_only_when_enabled(
     names = [getattr(key, "name", "") for key, _ in enabled.listeners]
     assert names == ["runtime.started", "runtime.stopping"]
 
-    # 告警桥是可选依赖：eventmail 缺席时降级为纯本地抓取。
-    assert [name for _, _, name in enabled.optional] == ["bangumi-alert-bridge"]
-    dependencies, _, _ = enabled.optional[0]
-    assert [getattr(key, "name", "") for key in dependencies] == [
-        "eventmail.alert_source.v2",
-        "eventmail.context_source.v2",
-    ]
+    for ctx in (disabled, enabled):
+        assert {
+            name: [key.name for key in keys] for keys, _, name in ctx.optional
+        } == optional
 
 
 def test_lifecycle_start_and_stop_open_and_close_background_lease(
@@ -294,7 +439,7 @@ def test_lifecycle_start_and_stop_open_and_close_background_lease(
     stopping = listeners["runtime.stopping"]
 
     # 用纯假协调器替换真实实现，只验证生命周期与租约接线。
-    from bangumi import runtime as runtime_module
+    from bangumi_test_plugin.bangumi import runtime as runtime_module
 
     coordinator = _FakeCoordinator(
         {"catalog": 3600.0, "schedule": 3600.0, "due": 3600.0}
@@ -305,15 +450,23 @@ def test_lifecycle_start_and_stop_open_and_close_background_lease(
         lambda self: coordinator,
     )
 
+    timers = ctx.services[TIMERS]
+    assert isinstance(timers, _BlockingTimers)
+
     async def exercise() -> None:
+        assert ctx.spawned == []
+        assert credentials.opened == []
         await started(object())
-        for _ in range(20):
-            await asyncio.sleep(0)
-            if credentials.opened:
-                break
+        await started(object())
+        assert [task.get_name() for task in ctx.spawned] == ["bangumi-anime-updates"]
+        await asyncio.sleep(0)
+        assert not ctx.spawned[0].done()
         await stopping(object())
+        assert ctx.spawned[0].done()
+        assert timers.handles[0].cleaned
+        await ctx.cleanups["bangumi-runtime"]()
 
     asyncio.run(exercise())
 
-    assert credentials.opened, "后台刷新必须开自己的凭据租约"
+    assert len(credentials.opened) == 1, "后台刷新必须只开一份凭据租约"
     assert credentials.leases[-1].closed is True

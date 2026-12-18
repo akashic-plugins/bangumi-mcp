@@ -73,7 +73,7 @@ def _python_sources() -> list[Path]:
         path
         for path in REPO.rglob("*.py")
         if not any(
-            part in {".git", ".venv", ".venv-test", "__pycache__", ".ruff_cache"}
+            part in {".git", ".cache", ".venv", ".venv-test", "__pycache__", ".ruff_cache"}
             for part in path.relative_to(REPO).parts
         )
     )

@@ -51,12 +51,12 @@ description: 分页查询用户的 Bangumi 收藏列表、单个条目状态和�
 主动提醒中的时间是 AniList 提供的计划放送时间。向用户解释时必须保持以下边界：
 
 - 只能说该集“计划放送”，不能说某个流媒体、字幕组或下载源已经上线。
-- 提醒可能因 Akashic proactive tick、会话繁忙或外部 channel 状态延后，不要把实际送达时间解释为计划时间发生变化。
+- 提醒可能因网络重试、值班调度或投递渠道状态延后，不要把实际送达时间解释为计划时间发生变化。
 - 标题和正文中的绝对时间及其时区是权威展示，不要改写为“刚刚”“N 分钟后”等相对时间。
-- 提醒由 Akashic 的 `wake` 投递链路在到期后自动发出，不经过本轮对话。不要把“插件已记录事件”说成“已经提醒过用户”：投递是否成功取决于 `wake` 是否配置了投递目标，模型无法从这里确认。
+- 新版 Akashic 由值班服务 `watch` 接收事件并决定是否通知用户，旧版使用 `eventmail` 和 `wake`。“插件已记录事件”或“值班已接收事件”都不能证明用户已收到消息。
 - `get_anime_update_alerts` 只读返回本地已到期的放送事件；`acknowledge_anime_update_alerts` 只在用户明确要求清理这些事件时调用。不要为了查询、重放或修改提醒而调用它们。
 - 用户想停止提醒时，说明用 `AKASHIC_BANGUMI_ANIME_PUSH_ENABLED=false` 重新运行 `main.py bangumi-configure`；不要删除或重建提醒数据库。
 
 ## 凭据
 
-不要请求用户在对话中粘贴 Access Token。Token 由用户通过 Akashic `main.py bangumi-configure` 写入私有凭据库，不得出现在回复、日志、命令参数或工具结果中。配置与升级只能由用户显式执行，模型不得代替用户运行配置程序。
+不要请求用户在对话中粘贴 Access Token。用户可以在 Akashic 插件设置的 Bangumi 表单配置或更换凭据。配置 AniList 放送提醒时，使用 `main.py bangumi-configure`。Token 只保存在宿主私有凭据库，不得出现在回复、日志、命令参数或工具结果中。配置与升级只能由用户显式执行，模型不得代替用户运行配置程序。

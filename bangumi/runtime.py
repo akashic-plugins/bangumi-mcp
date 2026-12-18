@@ -1,13 +1,11 @@
 """插件运行时：把固定配置、凭据租约与工具调用接到领域实现。
 
-工具调用是异步的：每次调用先打开一次宿主凭据短租约，把同步 HTTP/SQLite 工作
-放到线程执行，最后关闭租约。凭据只在调用期间存在，不长期持有明文；candidate
-校验期若宿主拒绝解析正式凭据，调用会返回明确错误而不是静默使用空 Token。
+工具和轮询借用当前代的后台凭据租约，或单独打开临时租约。等同步工作线程
+退出后才关闭临时租约。HTTP 会话只复用连接，每次请求重新从租约取得认证头。
 """
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
@@ -19,11 +17,14 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 from ._host_contract import (
     ALERT_SOURCE,
     CONTEXT_SOURCE,
+    WATCH_EVENTS,
     CredentialRef,
     PluginContext,
 )
-from .alert_source import SOURCE_ID, AlertBinding, BangumiAlertBridge
+from .alert_source import SOURCE_ID, AlertBinding, BangumiAlertBridge, WatchAlertBridge
 from .anime_push_loop import AnimeUpdateLoop, PluginTimersPort
+from .anime_updates import AnimeUpdateCoordinator, AnimeUpdateStore
+from .client import BangumiClient
 from .confirmation import ConfirmationStore
 from .query import CollectionQuerySessionStore, QueryConfirmationStore
 from .service import (
@@ -33,10 +34,9 @@ from .service import (
 )
 from .settings import BangumiRuntimeConfig, BangumiSettings
 from .tools import ToolExecutionError, ToolResultValue, tool_error, tool_success
+from .transport import SessionPool, run_sync_to_completion
 
 if TYPE_CHECKING:
-    from .anime_updates import AnimeUpdateCoordinator
-    from .client import BangumiClient
     from .query import CollectionQueryRequestOperation
     from .settings import AnimePushSettings
 
@@ -106,13 +106,39 @@ class BangumiRuntime:
     data_dir: Path
     credentials: CredentialProvider | None = None
     timers: PluginTimersPort | None = None
-    ctx: object | None = None
-    _client: BangumiClient | None = field(default=None, init=False, repr=False)
-    _service: BangumiService | None = field(default=None, init=False, repr=False)
-    _store: object | None = field(default=None, init=False, repr=False)
+    ctx: PluginContext | None = None
+    _http: SessionPool = field(default_factory=SessionPool, init=False, repr=False)
+    _client: BangumiClient = field(init=False, repr=False)
+    _service: BangumiService = field(init=False, repr=False)
+    _store: AnimeUpdateStore = field(init=False, repr=False)
     _background_lease: object | None = field(default=None, init=False, repr=False)
     _loop: AnimeUpdateLoop | None = field(default=None, init=False, repr=False)
     _bridge: BangumiAlertBridge | None = field(default=None, init=False, repr=False)
+    _watch: WatchAlertBridge | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # 在线程池开始并发调用前构造唯一的确认记录、连接池和事件库句柄。
+        # 构造时不建连、不打开数据库，也不读取凭据。
+        self._client = BangumiClient(
+            BangumiRuntimeConfig(
+                token_provider=lambda: self._token("access_token"),
+                user_agent=self.settings.user_agent,
+            ),
+            session=self._http,
+        )
+        self._service = BangumiService(
+            self._client,
+            ConfirmationStore(),
+            QueryConfirmationStore(),
+            CollectionQuerySessionStore(),
+        )
+        self._store = AnimeUpdateStore(self.data_dir / "anime_updates.db")
+
+    async def aclose(self) -> None:
+        try:
+            await self.stop_background_refresh()
+        finally:
+            self._http.close()
 
     # ---- 发现合同 ----
 
@@ -125,53 +151,25 @@ class BangumiRuntime:
 
     # ---- 领域调用（同步实现，由 invoke 放到线程执行）----
 
-    def _bangumi(self) -> BangumiService:
-        if self._service is None:
-            self._service = BangumiService(
-                self._bangumi_client(),
-                ConfirmationStore(),
-                QueryConfirmationStore(),
-                CollectionQuerySessionStore(),
-            )
-        return self._service
-
-    def _bangumi_client(self) -> BangumiClient:
-        """后台刷新直接使用 client：它提供 get_me / get_subject 等底层读取。
-
-        ``BangumiService`` 只有面向工具的高层方法，没有这些接口；协调器此前
-        被传入 service，导致 ``refresh_catalog`` 抛 AttributeError 后静默失败。
-        """
-
-        if self._client is None:
-            from .client import BangumiClient
-
-            self._client = BangumiClient(
-                BangumiRuntimeConfig(
-                    token_provider=lambda: self._token("access_token"),
-                    user_agent=self.settings.user_agent,
-                )
-            )
-        return self._client
-
     def list_collections(
         self,
         subject_type: SubjectTypeFilter = "all",
         status: CollectionStatusFilter = "all",
     ) -> object:
-        return self._bangumi().list_collections(subject_type, status)
+        return self._service.list_collections(subject_type, status)
 
     def count_collections(
         self,
         subject_type: SubjectTypeFilter = "all",
         status: CollectionStatusFilter = "all",
     ) -> object:
-        return self._bangumi().count_collections(subject_type, status)
+        return self._service.count_collections(subject_type, status)
 
     def continue_collection_query(self, query_id: str) -> object:
-        return self._bangumi().continue_collection_query(query_id)
+        return self._service.continue_collection_query(query_id)
 
     def get_collection_status(self, subject_id: int) -> object:
-        return self._bangumi().get_collection_status(subject_id)
+        return self._service.get_collection_status(subject_id)
 
     def prepare_collection_query(
         self,
@@ -183,7 +181,7 @@ class BangumiRuntime:
         requested_count: int = 10,
         return_all_matches: bool = False,
     ) -> object:
-        return self._bangumi().prepare_collection_query(
+        return self._service.prepare_collection_query(
             subject_type=subject_type,
             status=status,
             operation=operation,
@@ -198,7 +196,7 @@ class BangumiRuntime:
         confirmation_id: str,
         confirmation_text: str,
     ) -> object:
-        return self._bangumi().execute_prepared_collection_query(
+        return self._service.execute_prepared_collection_query(
             confirmation_id,
             confirmation_text,
         )
@@ -208,7 +206,7 @@ class BangumiRuntime:
         subject_id: int,
         status: CollectionTargetStatus,
     ) -> object:
-        return self._bangumi().prepare_collection_status_update(
+        return self._service.prepare_collection_status_update(
             subject_id,
             status,
         )
@@ -218,7 +216,7 @@ class BangumiRuntime:
         subject_id: int,
         episode_number: int,
     ) -> object:
-        return self._bangumi().prepare_anime_progress_update(
+        return self._service.prepare_anime_progress_update(
             subject_id,
             episode_number,
         )
@@ -228,33 +226,26 @@ class BangumiRuntime:
         confirmation_id: str,
         confirmation_text: str,
     ) -> object:
-        return self._bangumi().commit_prepared_update(
+        return self._service.commit_prepared_update(
             confirmation_id,
             confirmation_text,
         )
 
-    def _anime_store(self) -> object:
-        if self._store is None:
-            from .anime_updates import AnimeUpdateStore
-
-            self._store = AnimeUpdateStore(self.data_dir / "anime_updates.db")
-        return self._store
-
     def fetch_pending_alerts(self, offset: int = 0, limit: int = 50) -> object:
-        """只读返回到期且尚未 ACK 的放送事件；未来接主动投递时复用。"""
+        """只读返回到期且尚未确认的放送事件。"""
 
-        return self._anime_store().fetch_pending(offset, limit)  # type: ignore[attr-defined]
+        return self._store.fetch_pending(offset, limit)
 
     def acknowledge_anime_update_alerts(self, event_ids: list[str]) -> object:
-        """按 event_id 确认放送事件；未来由投递方 ACK，现在只供显式清理。"""
+        """按 event_id 手动确认放送事件。"""
 
-        count = self._anime_store().acknowledge(  # type: ignore[attr-defined]
+        count = self._store.acknowledge(
             event_ids,
             datetime.now(timezone.utc),
         )
         return {"acked": count}
 
-    # ---- 后台刷新（只抓取，不投递）----
+    # ---- 后台刷新 ----
 
     @property
     def background_refresh_enabled(self) -> bool:
@@ -285,7 +276,7 @@ class BangumiRuntime:
             return
         if self._background_lease is None:
             self._background_lease = await self._enter_lease()
-        await self.anime_update_loop().start()
+        await self.anime_update_loop().start(self.ctx)
 
     async def stop_background_refresh(self) -> None:
         """停止刷新循环并关闭它的长期租约。"""
@@ -302,19 +293,30 @@ class BangumiRuntime:
 
     def _coordinator(self) -> AnimeUpdateCoordinator:
         from .anilist import AniListClient
-        from .anime_updates import AnimeUpdateCoordinator
 
         return AnimeUpdateCoordinator(
-            self._anime_store(),  # type: ignore[arg-type]
-            self._bangumi_client(),
+            self._store,
+            self._client,
             AniListClient(
                 user_agent=self.settings.user_agent,
                 token_provider=lambda: self._token("anilist_token"),
+                session=self._http,
             ),
             self.settings.anime_push,
+            run_work=self._run_in_lease,
         )
 
-    # ---- 告警投递桥（依赖第一方 eventmail）----
+    # ---- 告警投递桥 ----
+
+    async def deploy_watch_bridge(self, child: PluginContext) -> None:
+        bridge = WatchAlertBridge(store=self._store, events=child.require(WATCH_EVENTS))
+
+        def detach() -> None:
+            if self._watch is bridge:
+                self._watch = None
+
+        await child.effect(lambda: detach, label="bangumi-watch-binding")
+        self._watch = bridge
 
     async def deploy_alert_bridge(self, child: PluginContext) -> BangumiAlertBridge:
         """在 eventmail 可用的子 Fiber 上绑定告警与上下文来源。
@@ -341,18 +343,26 @@ class BangumiRuntime:
             contexts.close()
             raise
 
-        self._bridge = BangumiAlertBridge(
-            store=self._anime_store(),
+        bridge = BangumiAlertBridge(
+            store=self._store,
             binding=AlertBinding(alerts=alerts, contexts=contexts),
         )
-        return self._bridge
+
+        def detach() -> None:
+            if self._bridge is bridge:
+                self._bridge = None
+
+        await child.effect(lambda: detach, label="bangumi-eventmail-binding")
+        self._bridge = bridge
+        return bridge
 
     async def sync_pending_alerts(self) -> dict[str, int]:
         """把本地 pending 事件同步进告警邮箱；没有桥时是空操作。"""
 
-        if self._bridge is None:
+        bridge = self._watch or self._bridge
+        if bridge is None:
             return {"reported": 0, "acknowledged": 0}
-        return await self._bridge.tick(datetime.now(timezone.utc))
+        return await bridge.tick(datetime.now(timezone.utc))
 
     # ---- 工具入口 ----
 
@@ -378,40 +388,15 @@ class BangumiRuntime:
             return tool_error(_error_text(error))
         return tool_success(payload)
 
-    async def _run_in_lease(
-        self,
-        work: Callable[[], T],
-        *,
-        allow_retry: bool = True,
-    ) -> T:
-        """在凭据租约内执行同步工作。
-
-        调用自己打开的租约必须自己关闭；后台长期租约是共享资源，不能在这里
-        ``aclose``，否则一次工具调用就会让后续所有调用（含后台刷新）永久失败。
-        """
+    async def _run_in_lease(self, work: Callable[[], T]) -> T:
+        """只在调用前检查失效租约。调用开始后即使断连也不能重放整次操作。"""
 
         lease, owned = await self._open_lease()
-        if lease is None:
-            return await asyncio.to_thread(work)
         token = _CALL_LEASE.set(lease)
-        released = False
         try:
-            return await asyncio.to_thread(work)
-        except RuntimeError:
-            # 业务异常（BangumiApiError / AniListApiError / AnimeMappingError 等）
-            # 也都继承 RuntimeError，不能靠异常类型判断租约是否失效，否则一次网络
-            # 抖动就会误清后台租约。这里只探测「租约还能不能读出凭据」。
-            if not allow_retry or owned or not self._lease_is_dead(lease):
-                raise
-            # 重试发生在 finally 之前，必须先撤掉本层的上下文绑定，
-            # 否则 _token() 仍会读到刚判定失效的租约。
-            _CALL_LEASE.reset(token)
-            released = True
-            self._background_lease = None
-            return await self._run_in_lease(work, allow_retry=False)
+            return await run_sync_to_completion(work)
         finally:
-            if not released:
-                _CALL_LEASE.reset(token)
+            _CALL_LEASE.reset(token)
             if owned:
                 closer = getattr(lease, "aclose", None)
                 if callable(closer):
@@ -438,7 +423,12 @@ class BangumiRuntime:
         """
 
         if self._background_lease is not None:
-            return self._background_lease, False
+            if not self._lease_is_dead(self._background_lease):
+                return self._background_lease, False
+            stale, self._background_lease = self._background_lease, None
+            closer = getattr(stale, "aclose", None)
+            if callable(closer):
+                await closer()
         return await self._enter_lease(), True
 
     async def _enter_lease(self) -> object | None:
@@ -491,7 +481,7 @@ def build_runtime(
     data_dir: Path,
     credentials: CredentialProvider | None,
     timers: PluginTimersPort | None,
-    ctx: object,
+    ctx: PluginContext,
 ) -> BangumiRuntime:
     """构造一次 apply 的运行时；凭据只在调用期间解析。"""
 
